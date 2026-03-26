@@ -1,0 +1,1451 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Phase 1 텍스트 마이닝 통합 도구</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/lodash.js/4.17.21/lodash.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: 'Segoe UI', sans-serif; }
+  .tab-active { border-bottom: 3px solid #3b82f6; color: #3b82f6; font-weight: 600; }
+  .subtab-active { background: #3b82f6; color: white; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .animate-spin { animation: spin 1s linear infinite; }
+</style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useCallback, useMemo, useEffect } = React;
+
+// ═══════════════════════════════════════════════════════
+// 감성 사전
+// ═══════════════════════════════════════════════════════
+const POSITIVE_WORDS = {
+  strong: ['훌륭하다','탁월하다','최고','완벽하다','감동','환상적','뛰어나다','극찬','대단하다','경이롭다','놀랍다','압도적','혁신적','위대하다','찬사'],
+  medium: ['좋다','만족','편리하다','유용하다','추천','괜찮다','기쁘다','감사','도움','적합','효과적','쾌적','합리적','우수','개선'],
+  weak: ['나쁘지않다','괜찮은편','무난하다','쓸만하다','그럭저럭','적당하다','보통이상','양호','수긍','납득']
+};
+const NEGATIVE_WORDS = {
+  strong: ['최악','끔찍하다','불량','불만','분노','짜증','환불','사기','실망','형편없다','엉망','쓰레기','고장','파손','결함'],
+  medium: ['나쁘다','불편하다','아쉽다','부족하다','느리다','비싸다','복잡하다','어렵다','불안','걱정','지연','오류','문제','하자','미흡'],
+  weak: ['그저그렇다','별로','애매하다','미묘하다','좀','약간','살짝','다소','조금','아무래도']
+};
+
+// ═══════════════════════════════════════════════════════
+// 한국어 기본 불용어
+// ═══════════════════════════════════════════════════════
+const KO_STOPWORDS = new Set([
+  '이다','있다','하다','되다','없다','않다','것이다','그것','이것','저것',
+  '있는','없는','하는','되는','한다','된다','있고','없고','했다','됐다',
+  '위해','대한','통해','따라','관련','때문','이후','현재','최근','지난',
+  '것으로','것이','으로','에서','부터','까지','에는','으로는','에서는',
+  '그리고','하지만','그러나','또한','그래서','따라서','때문에','이에',
+  '등을','들이','들은','들의','들을','에게','에서의','으로의',
+  '올해','작년','내년','지금','오늘','어제','내일',
+  '매우','정말','아주','상당히','다소','약간','대략',
+  '것은','것을','것에','것의','수도','바로','관한',
+  '대해','의한','인한','기자','뉴스','보도','사진','제공','출처','연합뉴스',
+]);
+
+// ═══════════════════════════════════════════════════════
+// 공통 유틸리티
+// ═══════════════════════════════════════════════════════
+function tokenize(text, stopwords) {
+  if (!text) return [];
+  const tokens = String(text).replace(/[^\uAC00-\uD7A3\u3131-\u3163a-zA-Z0-9\s]/g, ' ')
+    .split(/\s+/).filter(t => t.length >= 2);
+  if (!stopwords || stopwords.size === 0) return tokens;
+  return tokens.filter(t => !stopwords.has(t));
+}
+
+// 불용어 자동 추천: 전체 문서의 N% 이상에 등장하는 고빈도 단어
+function recommendStopwords(rows, textCol, threshold = 0.5) {
+  const N = rows.length;
+  const docFreq = {};
+  rows.forEach(r => {
+    const unique = new Set(tokenize(String(r[textCol] || '')));
+    unique.forEach(t => { docFreq[t] = (docFreq[t] || 0) + 1; });
+  });
+  // 문서 빈도 50% 이상인 단어 추천
+  const recommended = _(docFreq)
+    .toPairs()
+    .filter(([word, freq]) => freq / N >= threshold && word.length >= 2)
+    .orderBy(1, 'desc')
+    .take(30)
+    .map(([word, freq]) => ({ word, docFreq: freq, ratio: +((freq / N) * 100).toFixed(1) }))
+    .value();
+  return recommended;
+}
+
+// Log TF-IDF (고빈도 단어 영향력 감소)
+function computeLogTfIdf(docs) {
+  const N = docs.length;
+  const df = {};
+  const tfs = docs.map(tokens => {
+    const tf = {};
+    const seen = new Set();
+    tokens.forEach(t => { tf[t] = (tf[t] || 0) + 1; seen.add(t); });
+    seen.forEach(t => { df[t] = (df[t] || 0) + 1; });
+    // log(1 + tf) 정규화
+    Object.keys(tf).forEach(t => { tf[t] = Math.log(1 + tf[t]); });
+    return tf;
+  });
+  return tfs.map(tf => {
+    const tfidf = {};
+    Object.keys(tf).forEach(t => {
+      tfidf[t] = tf[t] * Math.log((N + 1) / ((df[t] || 0) + 1));
+    });
+    return tfidf;
+  });
+}
+
+// 벡터 L2 정규화 (Spherical K-means용)
+function normalizeVectors(vectors) {
+  return vectors.map(v => {
+    let mag = 0;
+    Object.values(v).forEach(val => { mag += val * val; });
+    mag = Math.sqrt(mag);
+    if (mag === 0) return v;
+    const norm = {};
+    Object.keys(v).forEach(k => { norm[k] = v[k] / mag; });
+    return norm;
+  });
+}
+
+// Bisecting K-means: 가장 큰 군집을 반복 분할
+function bisectingKMeans(vectors, targetK) {
+  if (vectors.length === 0) return [];
+  // 시작: 모든 문서 = 군집 0
+  let clusters = [{ indices: _.range(vectors.length) }];
+
+  while (clusters.length < targetK) {
+    // 가장 큰 군집 찾기
+    const largest = _.maxBy(clusters, c => c.indices.length);
+    if (largest.indices.length < 4) break; // 너무 작으면 중단
+
+    // 해당 군집만 K=2로 분할
+    const subVectors = largest.indices.map(i => vectors[i]);
+    const subAssign = kMeans(subVectors, 2);
+
+    const group0 = [], group1 = [];
+    largest.indices.forEach((origIdx, i) => {
+      if (subAssign[i] === 0) group0.push(origIdx);
+      else group1.push(origIdx);
+    });
+
+    // 분할 실패 (한쪽이 비면) → 다음 큰 군집 시도
+    if (group0.length === 0 || group1.length === 0) {
+      largest._skipSplit = true;
+      // 다른 분할 가능한 군집이 있는지 확인
+      const splittable = clusters.filter(c => !c._skipSplit && c.indices.length >= 4);
+      if (splittable.length === 0) break;
+      continue;
+    }
+
+    // 기존 군집을 2개로 교체
+    clusters = clusters.filter(c => c !== largest);
+    clusters.push({ indices: group0 }, { indices: group1 });
+  }
+
+  // assignments 배열 생성
+  const assignments = new Array(vectors.length).fill(0);
+  clusters.forEach((c, ci) => {
+    c.indices.forEach(i => { assignments[i] = ci; });
+  });
+  return assignments;
+}
+
+function getNgrams(tokens, n) {
+  const grams = [];
+  for (let i = 0; i <= tokens.length - n; i++) grams.push(tokens.slice(i, i + n).join(''));
+  return grams;
+}
+
+function computeTfIdf(docs) {
+  const N = docs.length;
+  const df = {};
+  const tfs = docs.map(tokens => {
+    const tf = {};
+    const seen = new Set();
+    tokens.forEach(t => { tf[t] = (tf[t] || 0) + 1; seen.add(t); });
+    seen.forEach(t => { df[t] = (df[t] || 0) + 1; });
+    const total = tokens.length || 1;
+    Object.keys(tf).forEach(t => { tf[t] /= total; });
+    return tf;
+  });
+  return tfs.map(tf => {
+    const tfidf = {};
+    Object.keys(tf).forEach(t => {
+      tfidf[t] = tf[t] * Math.log((N + 1) / ((df[t] || 0) + 1));
+    });
+    return tfidf;
+  });
+}
+
+function kMeansInternal(arrs, dims, k, maxIter = 50) {
+  const indices = _.sampleSize(_.range(arrs.length), Math.min(k, arrs.length));
+  let centroids = indices.map(i => [...arrs[i]]);
+  let assignments = new Array(arrs.length).fill(0);
+  for (let iter = 0; iter < maxIter; iter++) {
+    const newAssign = arrs.map(pt => {
+      let best = 0, bestD = Infinity;
+      centroids.forEach((c, ci) => {
+        let d = 0;
+        for (let i = 0; i < dims.length; i++) d += (pt[i] - c[i]) ** 2;
+        if (d < bestD) { bestD = d; best = ci; }
+      });
+      return best;
+    });
+    if (_.isEqual(newAssign, assignments)) break;
+    assignments = newAssign;
+    centroids = centroids.map((c, ci) => {
+      const members = arrs.filter((_, i) => assignments[i] === ci);
+      if (!members.length) return c;
+      return dims.map((dim, di) => _.meanBy(members, m => m[di]));
+    });
+  }
+  return { assignments, centroids };
+}
+
+function prepareVectors(vectors) {
+  const allKeys = new Set();
+  vectors.forEach(v => Object.keys(v).forEach(k => allKeys.add(k)));
+  const dims = [...allKeys];
+  const toArr = v => dims.map(d => v[d] || 0);
+  return { arrs: vectors.map(toArr), dims };
+}
+
+function kMeans(vectors, k, maxIter = 50) {
+  if (vectors.length === 0) return [];
+  const { arrs, dims } = prepareVectors(vectors);
+  return kMeansInternal(arrs, dims, k, maxIter).assignments;
+}
+
+function silhouetteScore(arrs, assignments, k) {
+  const n = arrs.length;
+  if (n < 2 || k < 2) return -1;
+  const dist = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += (a[i] - b[i]) ** 2; return Math.sqrt(s); };
+  let totalSil = 0;
+  for (let i = 0; i < n; i++) {
+    const ci = assignments[i];
+    const same = arrs.filter((_, j) => j !== i && assignments[j] === ci);
+    const a = same.length > 0 ? _.meanBy(same, p => dist(arrs[i], p)) : 0;
+    let b = Infinity;
+    for (let c = 0; c < k; c++) {
+      if (c === ci) continue;
+      const others = arrs.filter((_, j) => assignments[j] === c);
+      if (others.length === 0) continue;
+      const meanD = _.meanBy(others, p => dist(arrs[i], p));
+      if (meanD < b) b = meanD;
+    }
+    if (b === Infinity) b = 0;
+    const sil = Math.max(a, b) > 0 ? (b - a) / Math.max(a, b) : 0;
+    totalSil += sil;
+  }
+  return totalSil / n;
+}
+
+function findOptimalK(vectors, minK = 2, maxK = 10) {
+  if (vectors.length === 0) return { bestK: 2, scores: [] };
+  const { arrs, dims } = prepareVectors(vectors);
+  maxK = Math.min(maxK, Math.floor(arrs.length / 2), 15);
+  if (maxK < minK) maxK = minK;
+  const scores = [];
+  for (let k = minK; k <= maxK; k++) {
+    const { assignments, centroids } = kMeansInternal(arrs, dims, k);
+    let wcss = 0;
+    arrs.forEach((pt, i) => { const c = centroids[assignments[i]]; for (let d = 0; d < dims.length; d++) wcss += (pt[d] - (c[d] || 0)) ** 2; });
+    const sampleSize = Math.min(arrs.length, 500);
+    const sampleIdx = arrs.length <= 500 ? _.range(arrs.length) : _.sampleSize(_.range(arrs.length), sampleSize);
+    const sil = silhouetteScore(sampleIdx.map(i => arrs[i]), sampleIdx.map(i => assignments[i]), k);
+    scores.push({ k, wcss: +wcss.toFixed(1), silhouette: +sil.toFixed(4) });
+  }
+  const bestEntry = _.maxBy(scores, 'silhouette');
+  return { bestK: bestEntry?.k || 3, scores };
+}
+
+function downloadExcel(wb, fileName) {
+  const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'base64' });
+  const blob = new Blob([Uint8Array.from(atob(wbout), c => c.charCodeAt(0))],
+    { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `${fileName}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+}
+
+// 감성 점수 계산 (트렌드에서도 재사용)
+function scoreSentiment(tokens, tfidf) {
+  let pos = 0, neg = 0;
+  tokens.forEach(t => {
+    const w = (tfidf[t] || 0.01) * 100;
+    if (POSITIVE_WORDS.strong.some(p => t.includes(p))) pos += 3 * w;
+    else if (POSITIVE_WORDS.medium.some(p => t.includes(p))) pos += 2 * w;
+    else if (POSITIVE_WORDS.weak.some(p => t.includes(p))) pos += 1 * w;
+    if (NEGATIVE_WORDS.strong.some(p => t.includes(p))) neg += 3 * w;
+    else if (NEGATIVE_WORDS.medium.some(p => t.includes(p))) neg += 2 * w;
+    else if (NEGATIVE_WORDS.weak.some(p => t.includes(p))) neg += 1 * w;
+  });
+  return pos - neg;
+}
+
+// ═══════════════════════════════════════════════════════
+// 감성분석
+// ═══════════════════════════════════════════════════════
+function runSentiment(rows, textCol, dateCol) {
+  const allTokens = rows.map(r => tokenize(r[textCol]));
+  const tfidfs = computeTfIdf(allTokens);
+  const results = rows.map((r, i) => {
+    let pos = 0, neg = 0;
+    allTokens[i].forEach(t => {
+      const w = (tfidfs[i][t] || 0.01) * 100;
+      if (POSITIVE_WORDS.strong.some(p => t.includes(p))) pos += 3 * w;
+      else if (POSITIVE_WORDS.medium.some(p => t.includes(p))) pos += 2 * w;
+      else if (POSITIVE_WORDS.weak.some(p => t.includes(p))) pos += 1 * w;
+      if (NEGATIVE_WORDS.strong.some(p => t.includes(p))) neg += 3 * w;
+      else if (NEGATIVE_WORDS.medium.some(p => t.includes(p))) neg += 2 * w;
+      else if (NEGATIVE_WORDS.weak.some(p => t.includes(p))) neg += 1 * w;
+    });
+    const total = pos - neg;
+    const label = total > 0.5 ? '긍정' : total < -0.5 ? '부정' : '중립';
+    return { ...r, 긍정점수: +pos.toFixed(2), 부정점수: +neg.toFixed(2), 감성점수: +total.toFixed(2), 감성라벨: label };
+  });
+  const grouped = _.groupBy(results, '감성라벨');
+  const stats = ['긍정', '중립', '부정'].map(l => ({
+    감성: l, 건수: (grouped[l] || []).length,
+    비율: (((grouped[l] || []).length / results.length) * 100).toFixed(1) + '%',
+    평균점수: +_.meanBy(grouped[l] || [{ 감성점수: 0 }], '감성점수').toFixed(2)
+  }));
+  let timeSeries = [];
+  if (dateCol) {
+    const byMonth = _.groupBy(results, r => { const s = String(r[dateCol] || ''); return s.length >= 7 ? s.slice(0, 7) : '미정'; });
+    timeSeries = Object.entries(byMonth).filter(([k]) => k !== '미정').sort().map(([month, items]) => ({
+      월: month, 건수: items.length,
+      긍정: items.filter(i => i.감성라벨 === '긍정').length,
+      중립: items.filter(i => i.감성라벨 === '중립').length,
+      부정: items.filter(i => i.감성라벨 === '부정').length,
+      평균점수: +_.meanBy(items, '감성점수').toFixed(2)
+    }));
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(results), '분석결과');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(stats), '통계');
+  if (timeSeries.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(timeSeries), '시계열');
+  return { results, stats, timeSeries, wb };
+}
+
+// ═══════════════════════════════════════════════════════
+// 군집분석
+// ═══════════════════════════════════════════════════════
+function runClustering(rows, textCol, k = 5, autoK = false, useBisecting = true, stopwords = new Set()) {
+  // 대용량 데이터 샘플링
+  const MAX_CLUSTER_ROWS = 1500;
+  let sampleRows = rows;
+  let sampled = false;
+  if (rows.length > MAX_CLUSTER_ROWS) {
+    sampleRows = _.sampleSize(rows, MAX_CLUSTER_ROWS);
+    sampled = true;
+  }
+
+  // 불용어 적용 토큰화
+  const mergedStopwords = new Set([...KO_STOPWORDS, ...stopwords]);
+  const allTokens = sampleRows.map(r => tokenize(r[textCol], mergedStopwords));
+  const ngramDocs = allTokens.map(tokens => getNgrams(tokens, 1));
+
+  // Log TF-IDF + L2 정규화 (Spherical K-means)
+  const tfidfs = computeLogTfIdf(ngramDocs);
+  const normalized = normalizeVectors(tfidfs);
+
+  // 차원 축소: 상위 500개 키워드만 유지
+  const allTermFreq = {};
+  normalized.forEach(v => Object.keys(v).forEach(t => { allTermFreq[t] = (allTermFreq[t] || 0) + Math.abs(v[t]); }));
+  const topTerms = new Set(_(allTermFreq).toPairs().orderBy(1, 'desc').take(500).map(0).value());
+  const reduced = normalized.map(v => {
+    const r = {};
+    Object.keys(v).forEach(t => { if (topTerms.has(t)) r[t] = v[t]; });
+    return r;
+  });
+
+  if (reduced.length === 0) return { results: [], summary: [], samples: [], wb: XLSX.utils.book_new(), optimalInfo: null, finalK: k, sampled: false };
+
+  let optimalInfo = null, finalK = k;
+  if (autoK) { optimalInfo = findOptimalK(reduced); finalK = optimalInfo.bestK; }
+  finalK = Math.min(finalK, Math.max(2, Math.floor(reduced.length / 3)));
+
+  // Bisecting K-means (균형 군집) 또는 일반 K-means
+  const assignments = useBisecting ? bisectingKMeans(reduced, finalK) : kMeans(reduced, finalK);
+
+  const results = sampleRows.map((r, i) => ({ ...r, _origIdx: i, 군집: (assignments[i] ?? 0) + 1 }));
+  const clusterGroups = _.groupBy(results, '군집');
+
+  const summary = Object.entries(clusterGroups).sort((a, b) => +a[0] - +b[0]).map(([cid, items]) => {
+    const allT = items.flatMap(item => {
+      const idx = item._origIdx;
+      if (idx == null || !reduced[idx]) return [];
+      return Object.keys(reduced[idx]).map(word => ({ word, score: reduced[idx][word] }));
+    });
+    const topWords = _(allT).groupBy('word').mapValues(g => _.sumBy(g, 'score')).toPairs().orderBy(1, 'desc').take(10).map(0).value();
+    return { 군집: +cid, 건수: items.length, 비율: ((items.length / sampleRows.length) * 100).toFixed(1) + '%', 주요키워드: topWords.join(', ') };
+  });
+
+  const samples = Object.entries(clusterGroups).sort((a, b) => +a[0] - +b[0]).flatMap(([cid, items]) =>
+    items.slice(0, 3).map(item => ({ 군집: +cid, 텍스트: String(item[textCol] || '').slice(0, 100) }))
+  );
+
+  const cleanResults = results.map(({ _origIdx, ...rest }) => rest);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cleanResults), '분류결과');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), '군집요약');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(samples), '샘플');
+  if (optimalInfo) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(optimalInfo.scores), '최적K분석');
+  return { results: cleanResults, summary, samples, wb, optimalInfo, finalK, sampled, totalRows: rows.length, sampleSize: sampleRows.length, removedStopwords: [...stopwords] };
+}
+
+// ═══════════════════════════════════════════════════════
+// 키워드 트렌드 — 시간 단위 그룹핑
+// ═══════════════════════════════════════════════════════
+function parseDate(val) {
+  if (!val) return null;
+  const s = String(val).trim();
+  // Excel serial number
+  if (/^\d{5}$/.test(s)) {
+    const d = new Date((+s - 25569) * 86400000);
+    return isNaN(d) ? null : d;
+  }
+  const d = new Date(s);
+  return isNaN(d) ? null : d;
+}
+
+function getISOWeek(d) {
+  const tmp = new Date(d.getTime());
+  tmp.setHours(0, 0, 0, 0);
+  tmp.setDate(tmp.getDate() + 3 - (tmp.getDay() + 6) % 7);
+  const week1 = new Date(tmp.getFullYear(), 0, 4);
+  const weekNum = 1 + Math.round(((tmp - week1) / 86400000 - 3 + (week1.getDay() + 6) % 7) / 7);
+  return `${tmp.getFullYear()}-W${String(weekNum).padStart(2, '0')}`;
+}
+
+function dateToPeriod(d, unit) {
+  if (!d) return null;
+  const y = d.getFullYear(), m = d.getMonth() + 1;
+  if (unit === 'week') return getISOWeek(d);
+  if (unit === 'month') return `${y}-${String(m).padStart(2, '0')}`;
+  if (unit === 'quarter') return `${y}-Q${Math.ceil(m / 3)}`;
+  if (unit === 'year') return `${y}`;
+  return `${y}-${String(m).padStart(2, '0')}`;
+}
+
+function groupByTimeUnit(rows, dateCol, unit) {
+  const groups = {};
+  rows.forEach(r => {
+    const d = parseDate(r[dateCol]);
+    const period = dateToPeriod(d, unit);
+    if (!period) return;
+    if (!groups[period]) groups[period] = [];
+    groups[period].push(r);
+  });
+  return groups;
+}
+
+function getAllPeriods(rows, dateCol, unit) {
+  const set = new Set();
+  rows.forEach(r => {
+    const d = parseDate(r[dateCol]);
+    const p = dateToPeriod(d, unit);
+    if (p) set.add(p);
+  });
+  return [...set].sort();
+}
+
+// ═══════════════════════════════════════════════════════
+// 트렌드 분석 엔진 8개
+// ═══════════════════════════════════════════════════════
+
+// 1. 기본 빈도 추이
+function analyzeBasicTrend(grouped, textCol, periods) {
+  const periodFreqs = {};
+  periods.forEach(p => {
+    const tokens = (grouped[p] || []).flatMap(r => tokenize(r[textCol]));
+    periodFreqs[p] = _.countBy(tokens);
+  });
+  const allKw = new Set();
+  Object.values(periodFreqs).forEach(f => Object.keys(f).forEach(k => allKw.add(k)));
+  const table = [...allKw].map(kw => {
+    const row = { 키워드: kw };
+    let total = 0;
+    periods.forEach(p => { const v = periodFreqs[p][kw] || 0; row[p] = v; total += v; });
+    row['총빈도'] = total;
+    return row;
+  }).filter(r => r['총빈도'] >= 3).sort((a, b) => b['총빈도'] - a['총빈도']);
+  return table.slice(0, 100);
+}
+
+// 2. 랭킹 변화
+function analyzeRanking(grouped, textCol, basePeriods, comparePeriods) {
+  const countKw = (periods) => {
+    const freq = {};
+    periods.forEach(p => {
+      (grouped[p] || []).flatMap(r => tokenize(r[textCol])).forEach(t => { freq[t] = (freq[t] || 0) + 1; });
+    });
+    return _(freq).toPairs().orderBy(1, 'desc').take(30).value();
+  };
+  const baseRank = countKw(basePeriods);
+  const compRank = countKw(comparePeriods);
+  const compMap = {};
+  compRank.forEach(([kw], i) => { compMap[kw] = i + 1; });
+  const baseMap = {};
+  baseRank.forEach(([kw], i) => { baseMap[kw] = i + 1; });
+
+  const result = baseRank.map(([kw, freq], i) => {
+    const basePos = i + 1;
+    const compPos = compMap[kw] || null;
+    let change = '';
+    if (!compPos) change = '신규진입';
+    else if (compPos > basePos) change = `▲${compPos - basePos}`;
+    else if (compPos < basePos) change = `▼${basePos - compPos}`;
+    else change = '―';
+    return { 순위: basePos, 키워드: kw, 기준빈도: freq, 비교순위: compPos || '-', 변동: change };
+  });
+
+  // 이탈 키워드 (비교기간에 있었지만 기준기간 상위 30에서 빠진 것)
+  const dropped = compRank.filter(([kw]) => !baseMap[kw]).map(([kw, freq], i) => ({
+    비교순위: compMap[kw], 키워드: kw, 비교빈도: freq, 상태: '순위이탈'
+  }));
+
+  return { ranking: result, dropped };
+}
+
+// 3. 변화탐지 (급상승/급하락/신규/소멸)
+function analyzeChanges(grouped, textCol, basePeriods, comparePeriods) {
+  const countKw = (periods) => {
+    const freq = {};
+    periods.forEach(p => {
+      (grouped[p] || []).flatMap(r => tokenize(r[textCol])).forEach(t => { freq[t] = (freq[t] || 0) + 1; });
+    });
+    return freq;
+  };
+  const baseFreq = countKw(basePeriods);
+  const compFreq = countKw(comparePeriods);
+  const allKw = new Set([...Object.keys(baseFreq), ...Object.keys(compFreq)]);
+
+  const surges = [], drops = [], newKw = [], gone = [];
+  allKw.forEach(kw => {
+    const b = baseFreq[kw] || 0;
+    const c = compFreq[kw] || 0;
+    if (c === 0 && b >= 3) newKw.push({ 키워드: kw, 기준빈도: b, 비교빈도: 0, 상태: '신규등장' });
+    else if (b === 0 && c >= 3) gone.push({ 키워드: kw, 기준빈도: 0, 비교빈도: c, 상태: '소멸' });
+    else if (c > 0 && b / c >= 2 && b >= 3) surges.push({ 키워드: kw, 기준빈도: b, 비교빈도: c, 증가율: +((b / c - 1) * 100).toFixed(0) });
+    else if (b > 0 && c / b >= 2 && c >= 3) drops.push({ 키워드: kw, 기준빈도: b, 비교빈도: c, 감소율: +((1 - b / c) * 100).toFixed(0) });
+  });
+  surges.sort((a, b) => b.증가율 - a.증가율);
+  drops.sort((a, b) => b.감소율 - a.감소율);
+  newKw.sort((a, b) => b.기준빈도 - a.기준빈도);
+  gone.sort((a, b) => b.비교빈도 - a.비교빈도);
+  return { surges: surges.slice(0, 50), drops: drops.slice(0, 50), newKw: newKw.slice(0, 50), gone: gone.slice(0, 50) };
+}
+
+// 4. 이동평균 이상치
+function analyzeAnomalies(grouped, textCol, periods, windowSize = 3) {
+  const periodFreqs = {};
+  periods.forEach(p => {
+    const tokens = (grouped[p] || []).flatMap(r => tokenize(r[textCol]));
+    periodFreqs[p] = _.countBy(tokens);
+  });
+  // 상위 빈도 키워드만 대상
+  const totalFreq = {};
+  Object.values(periodFreqs).forEach(f => { Object.entries(f).forEach(([k, v]) => { totalFreq[k] = (totalFreq[k] || 0) + v; }); });
+  const topKw = _(totalFreq).toPairs().orderBy(1, 'desc').take(100).map(0).value();
+
+  const anomalies = [];
+  topKw.forEach(kw => {
+    const vals = periods.map(p => periodFreqs[p][kw] || 0);
+    for (let i = windowSize; i < vals.length; i++) {
+      const window = vals.slice(i - windowSize, i);
+      const mean = _.mean(window);
+      const std = Math.sqrt(_.meanBy(window, v => (v - mean) ** 2));
+      if (std === 0) continue;
+      const zScore = (vals[i] - mean) / std;
+      if (Math.abs(zScore) >= 2) {
+        anomalies.push({
+          키워드: kw,
+          기간: periods[i],
+          실제값: vals[i],
+          이동평균: +mean.toFixed(1),
+          표준편차: +std.toFixed(1),
+          Z점수: +zScore.toFixed(2),
+          유형: zScore > 0 ? '급증' : '급감'
+        });
+      }
+    }
+  });
+  anomalies.sort((a, b) => Math.abs(b.Z점수) - Math.abs(a.Z점수));
+  return anomalies.slice(0, 100);
+}
+
+// 5. 공출현 네트워크
+function analyzeCooccurrence(rows, textCol) {
+  // 대용량 시 샘플링 + 토큰 수 제한
+  const sampleRows = rows.length > 2000 ? _.sampleSize(rows, 2000) : rows;
+  const N = sampleRows.length;
+  const docFreq = {};
+  const pairFreq = {};
+  sampleRows.forEach(r => {
+    const tokens = [...new Set(tokenize(r[textCol]))].slice(0, 30); // 문서당 최대 30개 토큰
+    tokens.forEach(t => { docFreq[t] = (docFreq[t] || 0) + 1; });
+    for (let i = 0; i < tokens.length; i++) {
+      for (let j = i + 1; j < tokens.length; j++) {
+        const pair = [tokens[i], tokens[j]].sort().join('|||');
+        pairFreq[pair] = (pairFreq[pair] || 0) + 1;
+      }
+    }
+  });
+
+  const pairs = _(pairFreq).toPairs().filter(([, v]) => v >= 3).orderBy(1, 'desc').take(80).value();
+  const result = pairs.map(([pair, freq]) => {
+    const [a, b] = pair.split('|||');
+    const pA = (docFreq[a] || 1) / N;
+    const pB = (docFreq[b] || 1) / N;
+    const pAB = freq / N;
+    const pmi = Math.log2(pAB / (pA * pB));
+    return { 키워드A: a, 키워드B: b, 공출현빈도: freq, PMI: +pmi.toFixed(3) };
+  });
+  result.sort((a, b) => b.PMI - a.PMI);
+  return result.slice(0, 50);
+}
+
+// 6. 토픽 트렌드
+function analyzeTopicTrend(grouped, textCol, periods, topicK = 5) {
+  let allRows = periods.flatMap(p => grouped[p] || []);
+  if (allRows.length < topicK * 2) return { topicSummary: [], topicTrend: [] };
+
+  // 대용량 시 샘플링
+  const MAX_TOPIC_ROWS = 1000;
+  if (allRows.length > MAX_TOPIC_ROWS) allRows = _.sampleSize(allRows, MAX_TOPIC_ROWS);
+
+  const allTokens = allRows.map(r => tokenize(r[textCol]));
+  const ngramDocs = allTokens.map(tokens => getNgrams(tokens, 1));
+  const rawTfidfs = computeTfIdf(ngramDocs);
+
+  // 차원 축소
+  const allTermFreq = {};
+  rawTfidfs.forEach(v => Object.keys(v).forEach(t => { allTermFreq[t] = (allTermFreq[t] || 0) + v[t]; }));
+  const topTerms = new Set(_(allTermFreq).toPairs().orderBy(1, 'desc').take(300).map(0).value());
+  const tfidfs = rawTfidfs.map(v => {
+    const r = {};
+    Object.keys(v).forEach(t => { if (topTerms.has(t)) r[t] = v[t]; });
+    return r;
+  });
+  const effectiveK = Math.min(topicK, Math.floor(allRows.length / 2));
+  if (effectiveK < 2) return { topicSummary: [], topicTrend: [] };
+  const assignments = kMeans(tfidfs, effectiveK);
+
+  // 원본 인덱스를 보존
+  const taggedRows = allRows.map((r, i) => ({ ...r, _topicIdx: i, _topic: (assignments[i] ?? 0) }));
+  const topicDocs = _.groupBy(taggedRows, '_topic');
+
+  // 토픽별 대표 키워드
+  const topicKeywords = {};
+  Object.entries(topicDocs).forEach(([tid, docs]) => {
+    const allT = docs.flatMap(d => {
+      const i = d._topicIdx;
+      if (i == null || !tfidfs[i]) return [];
+      return Object.keys(tfidfs[i]).map(word => ({ word, score: tfidfs[i][word] }));
+    });
+    topicKeywords[tid] = _(allT).groupBy('word').mapValues(g => _.sumBy(g, 'score')).toPairs().orderBy(1, 'desc').take(8).map(0).value();
+  });
+
+  // 토픽 요약
+  const topicSummary = Object.entries(topicDocs).sort((a, b) => +a[0] - +b[0]).map(([tid, docs]) => ({
+    토픽: `토픽${+tid + 1}`,
+    문서수: docs.length,
+    비율: ((docs.length / allRows.length) * 100).toFixed(1) + '%',
+    대표키워드: (topicKeywords[tid] || []).join(', ')
+  }));
+
+  // 기간별 토픽 비율 — 인덱스 기반 매핑
+  // allRows는 periods 순서로 flatMap 되었으므로, 각 기간별 오프셋��� 추적
+  let offset = 0;
+  const periodOffsets = {};
+  periods.forEach(p => {
+    const count = (grouped[p] || []).length;
+    periodOffsets[p] = { start: offset, count };
+    offset += count;
+  });
+
+  const topicTrend = periods.map(p => {
+    const { start, count } = periodOffsets[p] || { start: 0, count: 0 };
+    const row = { 기간: p, 문서수: count };
+    const topicCounts = {};
+    for (let i = start; i < start + count; i++) {
+      const t = assignments[i] ?? 0;
+      topicCounts[t] = (topicCounts[t] || 0) + 1;
+    }
+    Object.keys(topicDocs).sort().forEach(tid => {
+      const cnt = topicCounts[+tid] || 0;
+      row[`토픽${+tid + 1}`] = count > 0 ? +((cnt / count) * 100).toFixed(1) : 0;
+    });
+    return row;
+  });
+
+  return { topicSummary, topicTrend };
+}
+
+// 7. 감성 연계 트렌드
+function analyzeSentimentTrend(grouped, textCol, periods) {
+  // 전체에서 상위 빈도 키워드 추출
+  const totalFreq = {};
+  periods.forEach(p => {
+    (grouped[p] || []).flatMap(r => tokenize(r[textCol])).forEach(t => { totalFreq[t] = (totalFreq[t] || 0) + 1; });
+  });
+  const topKw = _(totalFreq).toPairs().orderBy(1, 'desc').take(20).map(0).value();
+
+  // 기간별, 키워드별 감성 평균 (사전 기반 경량 점수)
+  // 먼저 각 문서의 토큰과 감성 점수를 한 번만 계산
+  const docCache = new Map();
+  const getDocScore = (r) => {
+    if (docCache.has(r)) return docCache.get(r);
+    const tokens = tokenize(r[textCol]);
+    const dummy = {}; tokens.forEach(t => { dummy[t] = 0.01; });
+    const score = scoreSentiment(tokens, dummy);
+    const result = { tokens, score };
+    docCache.set(r, result);
+    return result;
+  };
+
+  const table = topKw.map(kw => {
+    const row = { 키워드: kw };
+    const scores = [];
+    periods.forEach(p => {
+      const pRows = grouped[p] || [];
+      const containing = pRows.filter(r => getDocScore(r).tokens.includes(kw));
+      if (containing.length === 0) { row[p] = '-'; return; }
+      const avg = _.meanBy(containing, r => getDocScore(r).score);
+      const val = +avg.toFixed(2);
+      row[p] = val;
+      scores.push(val);
+    });
+    // 전체 추세 방향
+    if (scores.length >= 2) {
+      const first = scores[0], last = scores[scores.length - 1];
+      row['추세'] = last > first + 0.5 ? '개선 ▲' : last < first - 0.5 ? '악화 ▼' : '유지 ―';
+    } else {
+      row['추세'] = '-';
+    }
+    return row;
+  });
+  return table;
+}
+
+// ═══════════════════════════════════════════════════════
+// 통합 트렌드 실행
+// ═══════════════════════════════════════════════════════
+function runTrendFull(rows, textCol, dateCol, unit, baseStart, baseEnd, compStart, compEnd) {
+  const grouped = groupByTimeUnit(rows, dateCol, unit);
+  const allPeriods = Object.keys(grouped).sort();
+  if (allPeriods.length === 0) return null;
+
+  const basePeriods = allPeriods.filter(p => p >= baseStart && p <= baseEnd);
+  const comparePeriods = allPeriods.filter(p => p >= compStart && p <= compEnd);
+
+  const basic = analyzeBasicTrend(grouped, textCol, allPeriods);
+  const ranking = analyzeRanking(grouped, textCol, basePeriods, comparePeriods);
+  const changes = analyzeChanges(grouped, textCol, basePeriods, comparePeriods);
+  const anomalies = analyzeAnomalies(grouped, textCol, allPeriods);
+  const cooccurrence = analyzeCooccurrence(rows, textCol);
+  const topic = analyzeTopicTrend(grouped, textCol, allPeriods);
+  const sentimentTrend = analyzeSentimentTrend(grouped, textCol, allPeriods);
+
+  // Excel
+  const wb = XLSX.utils.book_new();
+  if (basic.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(basic), '기간별빈도');
+  if (ranking.ranking.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(ranking.ranking), '랭킹비교');
+  if (ranking.dropped.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(ranking.dropped), '순위이탈');
+  if (changes.surges.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(changes.surges), '급상승');
+  if (changes.drops.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(changes.drops), '급하락');
+  if (changes.newKw.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(changes.newKw), '신규등장');
+  if (changes.gone.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(changes.gone), '소멸');
+  if (anomalies.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(anomalies), '이상치');
+  if (cooccurrence.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cooccurrence), '공출현키워드');
+  if (topic.topicSummary.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(topic.topicSummary), '토픽요약');
+  if (topic.topicTrend.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(topic.topicTrend), '토픽추이');
+  if (sentimentTrend.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sentimentTrend), '감성연계트렌드');
+
+  return {
+    basic, ranking, changes, anomalies, cooccurrence, topic, sentimentTrend,
+    wb, allPeriods, basePeriods, comparePeriods,
+    meta: { unit, baseStart, baseEnd, compStart, compEnd }
+  };
+}
+
+// ═══════════════════════════════════════════════════════
+// UI 컴포넌트
+// ═══════════════════════════════════════════════════════
+function ResultTable({ title, data, maxRows }) {
+  if (!data || !data.length) return null;
+  const cols = Object.keys(data[0]);
+  const display = maxRows ? data.slice(0, maxRows) : data;
+  return (
+    <div className="bg-white rounded-xl shadow p-6 overflow-x-auto">
+      <h3 className="font-semibold mb-3">{title}</h3>
+      <table className="w-full text-sm border-collapse">
+        <thead>
+          <tr className="bg-gray-50">
+            {cols.map(c => <th key={c} className="border px-3 py-2 text-left font-medium text-gray-600 whitespace-nowrap">{c}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {display.map((row, i) => (
+            <tr key={i} className="hover:bg-gray-50">
+              {cols.map(c => <td key={c} className="border px-3 py-1.5 max-w-xs truncate">{String(row[c] ?? '')}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {maxRows && data.length > maxRows && <p className="text-xs text-gray-400 mt-2">상위 {maxRows}건 표시 (전체 {data.length}건)</p>}
+    </div>
+  );
+}
+
+function StatCard({ label, value, sub, color }) {
+  const colors = {
+    green: 'bg-green-50 text-green-700', red: 'bg-red-50 text-red-700',
+    blue: 'bg-blue-50 text-blue-700', amber: 'bg-amber-50 text-amber-700',
+    purple: 'bg-purple-50 text-purple-700', gray: 'bg-gray-50 text-gray-600'
+  };
+  return (
+    <div className={`rounded-lg p-4 text-center ${colors[color] || colors.gray}`}>
+      <div className="text-2xl font-bold">{value}</div>
+      <div className="text-sm">{label}</div>
+      {sub && <div className="text-xs mt-1 opacity-75">{sub}</div>}
+    </div>
+  );
+}
+
+// ─── 트렌드 결과 서브탭 컴포넌트 ───
+function TrendResults({ result }) {
+  const [subTab, setSubTab] = useState('basic');
+  const tabs = [
+    ['basic', '기본분석'], ['ranking', '랭킹변화'], ['changes', '변화탐지'],
+    ['anomaly', '이상치'], ['cooccur', '공출현'], ['topic', '토픽트렌드'], ['sentiment', '감성연계']
+  ];
+
+  return (
+    <div className="space-y-4">
+      {/* 서브탭 */}
+      <div className="flex flex-wrap gap-1.5">
+        {tabs.map(([key, label]) => (
+          <button key={key} onClick={() => setSubTab(key)}
+            className={`px-3 py-1.5 text-xs rounded-full font-medium transition ${
+              subTab === key ? 'subtab-active' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* 메타 정보 */}
+      <div className="bg-gray-50 rounded-lg px-4 py-2 text-xs text-gray-500">
+        시간단위: <b>{({week:'주',month:'월',quarter:'분기',year:'년'})[result.meta.unit]}</b> |
+        전체기간: {result.allPeriods[0]} ~ {result.allPeriods[result.allPeriods.length - 1]} ({result.allPeriods.length}개 구간) |
+        기준: {result.meta.baseStart}~{result.meta.baseEnd} |
+        비교: {result.meta.compStart}~{result.meta.compEnd}
+      </div>
+
+      {/* 기본분석 */}
+      {subTab === 'basic' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-3 gap-3">
+            <StatCard label="전체 기간 수" value={result.allPeriods.length} color="blue" />
+            <StatCard label="추출 키워드" value={result.basic.length + '개'} color="purple" />
+            <StatCard label="총 문서" value={result.allPeriods.reduce((s, p) => s + (result.basic[0]?.[p] || 0), 0) > 0 ? '' : '-'} sub="기간별빈도 참조" color="gray" />
+          </div>
+          <ResultTable title="기간별 키워드 빈도 (상위 50)" data={result.basic} maxRows={50} />
+        </div>
+      )}
+
+      {/* 랭킹변화 */}
+      {subTab === 'ranking' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-6">
+            <div>
+              <h4 className="font-semibold text-sm mb-2 text-blue-700">기준기간 상위 키워드</h4>
+              {result.ranking.ranking.length > 0 ? (
+                <table className="w-full text-sm border-collapse">
+                  <thead><tr className="bg-blue-50">
+                    <th className="border px-2 py-1.5 text-left">#</th>
+                    <th className="border px-2 py-1.5 text-left">키워드</th>
+                    <th className="border px-2 py-1.5 text-right">빈도</th>
+                    <th className="border px-2 py-1.5 text-center">변동</th>
+                  </tr></thead>
+                  <tbody>
+                    {result.ranking.ranking.map((r, i) => (
+                      <tr key={i} className="hover:bg-gray-50">
+                        <td className="border px-2 py-1">{r.순위}</td>
+                        <td className="border px-2 py-1 font-medium">{r.키워드}</td>
+                        <td className="border px-2 py-1 text-right">{r.기준빈도}</td>
+                        <td className={`border px-2 py-1 text-center font-medium ${
+                          r.변동.includes('▲') ? 'text-green-600' : r.변동.includes('▼') ? 'text-red-600' : r.변동 === '신규진입' ? 'text-blue-600' : 'text-gray-400'
+                        }`}>{r.변동}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : <p className="text-gray-400 text-sm">데이터 없음</p>}
+            </div>
+            <div>
+              <h4 className="font-semibold text-sm mb-2 text-red-700">순위 이탈 키워드</h4>
+              {result.ranking.dropped.length > 0 ? (
+                <table className="w-full text-sm border-collapse">
+                  <thead><tr className="bg-red-50">
+                    <th className="border px-2 py-1.5 text-left">비교순위</th>
+                    <th className="border px-2 py-1.5 text-left">키워드</th>
+                    <th className="border px-2 py-1.5 text-right">비교빈도</th>
+                  </tr></thead>
+                  <tbody>
+                    {result.ranking.dropped.map((r, i) => (
+                      <tr key={i} className="hover:bg-gray-50">
+                        <td className="border px-2 py-1">{r.비교순위}</td>
+                        <td className="border px-2 py-1">{r.키워드}</td>
+                        <td className="border px-2 py-1 text-right">{r.비교빈도}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : <p className="text-gray-400 text-sm">이탈 키워드 없음</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 변화탐지 */}
+      {subTab === 'changes' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-4 gap-3">
+            <StatCard label="급상승" value={result.changes.surges.length + '건'} color="red" />
+            <StatCard label="급하락" value={result.changes.drops.length + '건'} color="blue" />
+            <StatCard label="신규등장" value={result.changes.newKw.length + '건'} color="green" />
+            <StatCard label="소멸" value={result.changes.gone.length + '건'} color="gray" />
+          </div>
+          {result.changes.surges.length > 0 && <ResultTable title="급상승 키워드 (기준 > 비교 x2)" data={result.changes.surges} maxRows={30} />}
+          {result.changes.drops.length > 0 && <ResultTable title="급하락 키워드 (비교 > 기준 x2)" data={result.changes.drops} maxRows={30} />}
+          {result.changes.newKw.length > 0 && <ResultTable title="신규 등장 (비교기간 0건 → 기준기간 3건+)" data={result.changes.newKw} maxRows={30} />}
+          {result.changes.gone.length > 0 && <ResultTable title="소멸 (비교기간 3건+ → 기준기간 0건)" data={result.changes.gone} maxRows={30} />}
+        </div>
+      )}
+
+      {/* 이상치 */}
+      {subTab === 'anomaly' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-3 gap-3">
+            <StatCard label="전체 이상치" value={result.anomalies.length + '건'} color="purple" />
+            <StatCard label="급증" value={result.anomalies.filter(a => a.유형 === '급증').length + '건'} color="red" />
+            <StatCard label="급감" value={result.anomalies.filter(a => a.유형 === '급감').length + '건'} color="blue" />
+          </div>
+          <div className="bg-amber-50 rounded-lg px-4 py-2 text-xs text-amber-700">
+            이동평균(직전 3구간) + 2배 표준편차 초과 시 이상치로 판정합니다. Z점수 절대값이 클수록 이상 정도가 큽니다.
+          </div>
+          {result.anomalies.length > 0 ? <ResultTable title="이상치 키워드" data={result.anomalies} maxRows={50} />
+            : <p className="text-gray-400 text-sm p-4">탐지된 이상치가 없습니다.</p>}
+        </div>
+      )}
+
+      {/* 공출현 */}
+      {subTab === 'cooccur' && (
+        <div className="space-y-4">
+          <div className="bg-indigo-50 rounded-lg px-4 py-2 text-xs text-indigo-700">
+            같은 문서에 동시 출현하는 키워드 쌍입니다. PMI(Pointwise Mutual Information)가 높을수록 우연이 아닌 의미있는 연관입니다.
+          </div>
+          <StatCard label="연관 키워드 쌍" value={result.cooccurrence.length + '쌍'} color="purple" />
+          {result.cooccurrence.length > 0 ? <ResultTable title="공출현 키워드 (PMI 순)" data={result.cooccurrence} maxRows={50} />
+            : <p className="text-gray-400 text-sm p-4">공출현 키워드가 없습니다.</p>}
+        </div>
+      )}
+
+      {/* 토픽 트렌드 */}
+      {subTab === 'topic' && (
+        <div className="space-y-4">
+          {result.topic.topicSummary.length > 0 ? (
+            <>
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+                {result.topic.topicSummary.map(t => (
+                  <div key={t.토픽} className="bg-white rounded-lg border p-3">
+                    <div className="font-bold text-blue-700 mb-1">{t.토픽}</div>
+                    <div className="text-lg font-semibold">{t.문서수}건 <span className="text-xs text-gray-400">({t.비율})</span></div>
+                    <div className="text-xs text-gray-500 mt-1 leading-relaxed">{t.대표키워드}</div>
+                  </div>
+                ))}
+              </div>
+              <ResultTable title="기간별 토픽 비율 (%)" data={result.topic.topicTrend} />
+            </>
+          ) : <p className="text-gray-400 text-sm p-4">데이터가 부족하여 토픽을 추출할 수 없습니다.</p>}
+        </div>
+      )}
+
+      {/* 감성 연계 */}
+      {subTab === 'sentiment' && (
+        <div className="space-y-4">
+          <div className="bg-emerald-50 rounded-lg px-4 py-2 text-xs text-emerald-700">
+            상위 20 키워드 각각에 대해, 해당 키워드를 포함한 문서들의 감성 점수 평균을 기간별로 계산합니다. 양수=긍정, 음수=부정.
+          </div>
+          {result.sentimentTrend.length > 0 ? (
+            <div className="bg-white rounded-xl shadow p-6 overflow-x-auto">
+              <h3 className="font-semibold mb-3">키워드별 감성 추이</h3>
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="bg-gray-50">
+                    {Object.keys(result.sentimentTrend[0]).map(c => (
+                      <th key={c} className="border px-3 py-2 text-left font-medium text-gray-600 whitespace-nowrap">{c}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.sentimentTrend.map((row, i) => (
+                    <tr key={i} className="hover:bg-gray-50">
+                      {Object.entries(row).map(([c, v]) => {
+                        let cls = 'border px-3 py-1.5';
+                        if (c === '추세') {
+                          cls += v.includes('▲') ? ' text-green-600 font-medium' : v.includes('▼') ? ' text-red-600 font-medium' : ' text-gray-400';
+                        } else if (c !== '키워드' && v !== '-') {
+                          cls += +v > 0.5 ? ' bg-green-50 text-green-700' : +v < -0.5 ? ' bg-red-50 text-red-700' : '';
+                        }
+                        return <td key={c} className={cls}>{String(v)}</td>;
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : <p className="text-gray-400 text-sm p-4">감성 연계 데이터가 없습니다.</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════
+// 메인 앱
+// ═══════════════════════════════════════════════════════
+function App() {
+  const [data, setData] = useState(null);
+  const [columns, setColumns] = useState([]);
+  const [fileName, setFileName] = useState('');
+  const [textCol, setTextCol] = useState('');
+  const [dateCol, setDateCol] = useState('');
+  const [tab, setTab] = useState('sentiment');
+  // 군집
+  const [clusterK, setClusterK] = useState(5);
+  const [autoK, setAutoK] = useState(false);
+  const [useBisecting, setUseBisecting] = useState(true);
+  const [stopwords, setStopwords] = useState(new Set());
+  const [stopwordInput, setStopwordInput] = useState('');
+  const [recommendedSW, setRecommendedSW] = useState([]);
+  // 트렌드
+  const [timeUnit, setTimeUnit] = useState('month');
+  const [baseStart, setBaseStart] = useState('');
+  const [baseEnd, setBaseEnd] = useState('');
+  const [compStart, setCompStart] = useState('');
+  const [compEnd, setCompEnd] = useState('');
+  // 공통
+  const [result, setResult] = useState(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState(null);
+
+  // 데이터 변경 시 기간 옵션 자동 계산
+  const periodOptions = useMemo(() => {
+    if (!data || !dateCol) return [];
+    return getAllPeriods(data, dateCol, timeUnit);
+  }, [data, dateCol, timeUnit]);
+
+  // 기간 옵션 변경 시 기본값 설정
+  useEffect(() => {
+    if (periodOptions.length >= 2) {
+      const mid = Math.floor(periodOptions.length / 2);
+      setCompStart(periodOptions[0]);
+      setCompEnd(periodOptions[mid - 1] || periodOptions[0]);
+      setBaseStart(periodOptions[mid]);
+      setBaseEnd(periodOptions[periodOptions.length - 1]);
+    } else if (periodOptions.length === 1) {
+      setBaseStart(periodOptions[0]); setBaseEnd(periodOptions[0]);
+      setCompStart(periodOptions[0]); setCompEnd(periodOptions[0]);
+    }
+  }, [periodOptions]);
+
+  // 불용어 자동 추천 (데이터+텍스트컬럼 변경 시)
+  useEffect(() => {
+    if (!data || !textCol) { setRecommendedSW([]); return; }
+    // 샘플링해서 빠르게 추천
+    const sample = data.length > 500 ? _.sampleSize(data, 500) : data;
+    const recs = recommendStopwords(sample, textCol, 0.4);
+    setRecommendedSW(recs);
+  }, [data, textCol]);
+
+  const addStopword = (word) => {
+    setStopwords(prev => new Set([...prev, word]));
+  };
+  const removeStopword = (word) => {
+    setStopwords(prev => { const n = new Set(prev); n.delete(word); return n; });
+  };
+  const addStopwordFromInput = () => {
+    const words = stopwordInput.split(/[,\s]+/).filter(w => w.trim().length >= 1);
+    if (words.length > 0) {
+      setStopwords(prev => new Set([...prev, ...words.map(w => w.trim())]));
+      setStopwordInput('');
+    }
+  };
+
+  const handleFile = useCallback((e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setFileName(file.name); setResult(null);
+    const reader = new FileReader();
+    if (file.name.endsWith('.txt')) {
+      reader.onload = (evt) => {
+        const lines = evt.target.result.split('\n').filter(l => l.trim());
+        const rows = lines.map((l, i) => ({ 번호: i + 1, 텍스트: l.trim() }));
+        setData(rows); setColumns(['번호', '텍스트']); setTextCol('텍스트');
+      };
+      reader.readAsText(file, 'UTF-8');
+    } else {
+      reader.onload = (evt) => {
+        const wb = XLSX.read(evt.target.result, { type: 'array' });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+        if (rows.length) {
+          setData(rows);
+          const cols = Object.keys(rows[0]);
+          setColumns(cols);
+          const tc = cols.find(c => /텍스트|내용|리뷰|text|content|comment|body|제목|title/i.test(c));
+          if (tc) setTextCol(tc);
+          const dc = cols.find(c => /날짜|date|일자|작성일|등록일|시간|month/i.test(c));
+          if (dc) setDateCol(dc);
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    }
+  }, []);
+
+  const runAnalysis = useCallback(() => {
+    if (!data || !textCol) return;
+    setRunning(true); setError(null); setResult(null);
+    setTimeout(() => {
+      try {
+        let res;
+        if (tab === 'sentiment') res = runSentiment(data, textCol, dateCol);
+        else if (tab === 'cluster') res = runClustering(data, textCol, clusterK, autoK, useBisecting, stopwords);
+        else if (tab === 'trend') res = runTrendFull(data, textCol, dateCol, timeUnit, baseStart, baseEnd, compStart, compEnd);
+        setResult(res);
+      } catch (err) {
+        console.error('분석 오류:', err);
+        setError(err.message || '알 수 없는 오류');
+      }
+      setRunning(false);
+    }, 200);
+  }, [data, textCol, dateCol, tab, clusterK, autoK, useBisecting, stopwords, timeUnit, baseStart, baseEnd, compStart, compEnd]);
+
+  const handleDownload = useCallback(() => {
+    if (!result?.wb) return;
+    const names = { sentiment: '감성분석', cluster: '군집분석', trend: '키워드트렌드' };
+    downloadExcel(result.wb, names[tab]);
+  }, [result, tab]);
+
+  return (
+    <div className="max-w-7xl mx-auto p-6">
+      <h1 className="text-3xl font-bold text-gray-800 mb-1">Phase 1 텍스트 마이닝 통합 도구</h1>
+      <p className="text-gray-500 mb-6">감성분석 · 군집분석 · 키워드 트렌드</p>
+
+      {/* 1. 파일 업로드 */}
+      <div className="bg-white rounded-xl shadow p-6 mb-6">
+        <h2 className="font-semibold text-lg mb-3">1. 데이터 업로드</h2>
+        <input type="file" accept=".xlsx,.xls,.csv,.txt" onChange={handleFile}
+          className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer" />
+        {data && <p className="mt-2 text-green-600 text-sm font-medium">{fileName} — {data.length}건 로드 완료</p>}
+      </div>
+
+      {/* 2. 컬럼 선택 */}
+      {data && (
+        <div className="bg-white rounded-xl shadow p-6 mb-6">
+          <h2 className="font-semibold text-lg mb-3">2. 컬럼 선택</h2>
+          <div className="flex flex-wrap gap-4">
+            <label className="flex flex-col">
+              <span className="text-sm text-gray-600 mb-1">텍스트 컬럼 *</span>
+              <select value={textCol} onChange={e => setTextCol(e.target.value)} className="border rounded-lg px-3 py-2 text-sm min-w-[180px]">
+                <option value="">선택...</option>
+                {columns.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </label>
+            <label className="flex flex-col">
+              <span className="text-sm text-gray-600 mb-1">날짜 컬럼 (선택)</span>
+              <select value={dateCol} onChange={e => setDateCol(e.target.value)} className="border rounded-lg px-3 py-2 text-sm min-w-[180px]">
+                <option value="">없음</option>
+                {columns.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* 탭 */}
+      {data && textCol && (
+        <>
+          <div className="flex gap-0 border-b mb-6">
+            {[['sentiment', '감성분석'], ['cluster', '군집분석'], ['trend', '키워드 트렌드']].map(([key, label]) => (
+              <button key={key} onClick={() => { setTab(key); setResult(null); setError(null); }}
+                className={`px-6 py-3 text-sm transition ${tab === key ? 'tab-active' : 'text-gray-500 hover:text-gray-700'}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* 3. 분석 설정 */}
+          <div className="bg-white rounded-xl shadow p-6 mb-6">
+            <h2 className="font-semibold text-lg mb-4">3. 분석 {tab === 'trend' ? '설정' : '실행'}</h2>
+
+            {/* 군집 옵션 */}
+            {tab === 'cluster' && (
+              <div className="mb-4 space-y-4">
+                {/* K 설정 */}
+                <div className="space-y-2">
+                  <span className="text-sm text-gray-600 font-medium">군집 수</span>
+                  <div className="flex items-center gap-4">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" name="kmode" checked={!autoK} onChange={() => setAutoK(false)} className="accent-blue-600" />
+                      <span className="text-sm text-gray-600">수동 지정</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" name="kmode" checked={autoK} onChange={() => setAutoK(true)} className="accent-blue-600" />
+                      <span className="text-sm text-gray-600">자동 최적 K</span>
+                    </label>
+                    {!autoK && (
+                      <input type="number" min="2" max="20" value={clusterK} onChange={e => setClusterK(+e.target.value)} className="border rounded px-2 py-1 w-20 text-sm" />
+                    )}
+                  </div>
+                </div>
+
+                {/* 알고리즘 선택 */}
+                <div className="space-y-2">
+                  <span className="text-sm text-gray-600 font-medium">알고리즘</span>
+                  <div className="flex items-center gap-4">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" name="algo" checked={useBisecting} onChange={() => setUseBisecting(true)} className="accent-blue-600" />
+                      <span className="text-sm text-gray-600">Bisecting K-means <span className="text-xs text-blue-500">(균형 분할, 권장)</span></span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" name="algo" checked={!useBisecting} onChange={() => setUseBisecting(false)} className="accent-blue-600" />
+                      <span className="text-sm text-gray-600">기본 K-means</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* 불용어 관리 */}
+                <div className="space-y-2">
+                  <span className="text-sm text-gray-600 font-medium">불용어 관리</span>
+
+                  {/* 추천 불용어 */}
+                  {recommendedSW.length > 0 && (
+                    <div className="bg-amber-50 rounded-lg p-3">
+                      <p className="text-xs text-amber-700 mb-2">추천 불용어 (문서의 40%+ 등장하는 고빈도 단어) — 클릭하여 추가:</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {recommendedSW.filter(r => !stopwords.has(r.word)).map(r => (
+                          <button key={r.word} onClick={() => addStopword(r.word)}
+                            className="px-2 py-0.5 text-xs rounded bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 transition">
+                            {r.word} <span className="text-amber-500">({r.ratio}%)</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 적용된 불용어 */}
+                  {stopwords.size > 0 && (
+                    <div className="bg-blue-50 rounded-lg p-3">
+                      <p className="text-xs text-blue-700 mb-2">적용 불용어 — 클릭하여 제거:</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[...stopwords].map(w => (
+                          <button key={w} onClick={() => removeStopword(w)}
+                            className="px-2 py-0.5 text-xs rounded bg-blue-600 text-white hover:bg-red-500 transition">
+                            {w} ✕
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 직접 입력 */}
+                  <div className="flex gap-2">
+                    <input type="text" value={stopwordInput} onChange={e => setStopwordInput(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter') addStopwordFromInput(); }}
+                      placeholder="불용어 직접 입력 (쉼표/공백 구분)"
+                      className="border rounded px-2 py-1 text-sm flex-1" />
+                    <button onClick={addStopwordFromInput}
+                      className="px-3 py-1 text-sm bg-gray-100 rounded hover:bg-gray-200 transition">추가</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 트렌드 옵션 */}
+            {tab === 'trend' && (
+              <div className="mb-4 space-y-4">
+                {!dateCol && <p className="text-amber-600 text-sm">날짜 컬럼을 선택해야 트렌드 분석이 가능합니다.</p>}
+                {dateCol && (
+                  <>
+                    {/* 시간 단위 */}
+                    <div>
+                      <span className="text-sm text-gray-600 font-medium block mb-2">시간 단위</span>
+                      <div className="flex gap-2">
+                        {[['week','주'],['month','월'],['quarter','분기'],['year','년']].map(([val, label]) => (
+                          <button key={val} onClick={() => setTimeUnit(val)}
+                            className={`px-4 py-1.5 text-sm rounded-lg border transition ${
+                              timeUnit === val ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-600 border-gray-200 hover:border-blue-300'}`}>
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 비교 시점 */}
+                    {periodOptions.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="bg-blue-50 rounded-lg p-4">
+                          <span className="text-sm font-medium text-blue-700 block mb-2">기준기간 (현재/최근)</span>
+                          <div className="flex items-center gap-2">
+                            <select value={baseStart} onChange={e => setBaseStart(e.target.value)} className="border rounded px-2 py-1 text-sm flex-1">
+                              {periodOptions.map(p => <option key={p} value={p}>{p}</option>)}
+                            </select>
+                            <span className="text-gray-400">~</span>
+                            <select value={baseEnd} onChange={e => setBaseEnd(e.target.value)} className="border rounded px-2 py-1 text-sm flex-1">
+                              {periodOptions.map(p => <option key={p} value={p}>{p}</option>)}
+                            </select>
+                          </div>
+                        </div>
+                        <div className="bg-gray-100 rounded-lg p-4">
+                          <span className="text-sm font-medium text-gray-600 block mb-2">비교기간 (이전)</span>
+                          <div className="flex items-center gap-2">
+                            <select value={compStart} onChange={e => setCompStart(e.target.value)} className="border rounded px-2 py-1 text-sm flex-1">
+                              {periodOptions.map(p => <option key={p} value={p}>{p}</option>)}
+                            </select>
+                            <span className="text-gray-400">~</span>
+                            <select value={compEnd} onChange={e => setCompEnd(e.target.value)} className="border rounded px-2 py-1 text-sm flex-1">
+                              {periodOptions.map(p => <option key={p} value={p}>{p}</option>)}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {periodOptions.length === 0 && dateCol && (
+                      <p className="text-amber-600 text-sm">날짜를 파싱할 수 없습니다. 날짜 형식이 YYYY-MM-DD 등 표준 형식인지 확인하세요.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* 실행 버튼 */}
+            <div className="flex gap-3">
+              <button onClick={runAnalysis} disabled={running || (tab === 'trend' && !dateCol)}
+                className="bg-blue-600 text-white px-6 py-2.5 rounded-lg font-medium hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition">
+                {running ? '분석 중...' : '분석 실행'}
+              </button>
+              {result?.wb && (
+                <button onClick={handleDownload}
+                  className="bg-green-600 text-white px-6 py-2.5 rounded-lg font-medium hover:bg-green-700 transition">
+                  Excel 다운로드
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ═══ 결과 영역 ═══ */}
+
+      {/* 로딩 */}
+      {running && (
+        <div className="bg-white rounded-xl shadow p-12 mb-6 text-center">
+          <div className="inline-block w-8 h-8 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin mb-4"></div>
+          <p className="text-gray-600 font-medium">분석 중입니다... 데이터 양에 따라 시간이 걸릴 수 있습니다.</p>
+        </div>
+      )}
+
+      {/* 에러 */}
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-6 mb-6">
+          <h3 className="text-red-700 font-semibold mb-1">분석 오류</h3>
+          <p className="text-red-600 text-sm">{error}</p>
+          <p className="text-red-400 text-xs mt-2">브라우저 콘솔(F12)에서 상세 오류를 확인할 수 있습니다.</p>
+        </div>
+      )}
+
+      {/* 감성분석 결과 */}
+      {result && tab === 'sentiment' && (
+        <div className="space-y-6">
+          <div className="bg-white rounded-xl shadow p-6">
+            <h3 className="font-semibold mb-3">감성 통계</h3>
+            <div className="grid grid-cols-3 gap-4">
+              {result.stats.map(s => (
+                <StatCard key={s.감성} label={`${s.감성} (${s.비율})`} value={s.건수 + '건'} sub={`평균 ${s.평균점수}`}
+                  color={s.감성 === '긍정' ? 'green' : s.감성 === '부정' ? 'red' : 'gray'} />
+              ))}
+            </div>
+          </div>
+          <ResultTable title="분석 결과 (상위 20건)" data={result.results} maxRows={20} />
+          {result.timeSeries.length > 0 && <ResultTable title="시계열" data={result.timeSeries} />}
+        </div>
+      )}
+
+      {/* 군집분석 결과 */}
+      {result && tab === 'cluster' && (
+        <div className="space-y-6">
+          {result.sampled && (
+            <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-2 text-sm text-amber-700">
+              대용량 데이터({result.totalRows.toLocaleString()}건)로 인해 {result.sampleSize.toLocaleString()}건을 랜덤 샘플링하여 분석했습니다.
+            </div>
+          )}
+          {result.optimalInfo && (
+            <div className="bg-white rounded-xl shadow p-6">
+              <h3 className="font-semibold mb-3">최적 K 분석 결과</h3>
+              <div className="bg-blue-50 rounded-lg p-4 mb-4">
+                <span className="text-blue-800 font-bold text-lg">최적 군집 수: K = {result.finalK}</span>
+                <span className="text-blue-600 text-sm ml-2">(실루엣 점수 기반)</span>
+              </div>
+              <table className="w-full text-sm border-collapse">
+                <thead><tr className="bg-gray-50">
+                  <th className="border px-3 py-2 text-left font-medium text-gray-600">K</th>
+                  <th className="border px-3 py-2 text-left font-medium text-gray-600">WCSS</th>
+                  <th className="border px-3 py-2 text-left font-medium text-gray-600">실루엣</th>
+                  <th className="border px-3 py-2"></th>
+                </tr></thead>
+                <tbody>
+                  {result.optimalInfo.scores.map(s => (
+                    <tr key={s.k} className={s.k === result.finalK ? 'bg-blue-50 font-semibold' : 'hover:bg-gray-50'}>
+                      <td className="border px-3 py-1.5">{s.k}</td>
+                      <td className="border px-3 py-1.5">{s.wcss.toLocaleString()}</td>
+                      <td className="border px-3 py-1.5">{s.silhouette.toFixed(4)}</td>
+                      <td className="border px-3 py-1.5 text-center">{s.k === result.finalK ? '← 선택' : ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <ResultTable title={`군집 요약 (K=${result.finalK || result.summary.length})`} data={result.summary} />
+          <ResultTable title="군집별 샘플" data={result.samples} />
+        </div>
+      )}
+
+      {/* 트렌드 결과 */}
+      {result && tab === 'trend' && <TrendResults result={result} />}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
